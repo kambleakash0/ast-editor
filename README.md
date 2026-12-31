@@ -22,8 +22,8 @@ Inspired by the research of [Jack Foxabbott](https://www.linkedin.com/in/foxabbo
 | Language | Extensions | Notes |
 | :--- | :--- | :--- |
 | Python | `.py` | Docstrings; module-level dict and list literals |
-| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Object literals |
-| TypeScript | `.ts`, `.tsx` | Interfaces, enums, type aliases, namespaces |
+| JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | Object and array literals, `export default`, `module.exports` |
+| TypeScript | `.ts`, `.tsx`, `.mts`, `.cts` | Interfaces, enums, type aliases, namespaces |
 | C | `.c`, `.h` | `.h` is parsed as C |
 | C++ | `.cpp`, `.cc`, `.cxx`, `.hpp`, `.hxx`, `.hh` | Templates, overloads, namespaces |
 | Ruby | `.rb` | |

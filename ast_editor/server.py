@@ -1,10 +1,18 @@
+import contextlib
+import functools
 import logging
 import os
-from importlib.metadata import PackageNotFoundError, version as _pkg_version
-from typing import Annotated
+import threading
+import weakref
+from collections.abc import Callable
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+from typing import Annotated, Any
 
 from mcp.server import MCPServer
-from mcp.types import ToolAnnotations
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import CallToolResult, InputRequiredResult, TextContent, ToolAnnotations
 from pydantic import Field
 
 from ast_editor.applier import Applier, ApplierError
@@ -23,7 +31,7 @@ _INSTRUCTIONS = (
     "(Class.method, overloads as A.m(int)), read_symbol to read one symbol "
     "(replace_function takes its text back as is), find_references before "
     "a rename. Config targets are key paths from the top level "
-    "(project.version); quote a key with dots (\"editor.fontSize\").\n\n"
+    '(project.version); quote a key with dots ("editor.fontSize").\n\n'
     "Use the narrowest tool: replace_in_body, insert_in_body or "
     "delete_in_body for a few lines, not replace_function or "
     "replace_function_body; add_parameter or remove_parameter for one "
@@ -43,17 +51,181 @@ def _server_version() -> str:
         return "0.0.0"
 
 
-mcp = MCPServer(
-    "AST-Code-Editor", instructions=_INSTRUCTIONS, version=_server_version()
-)
+def _error_result(text: str) -> CallToolResult:
+    """The MCP error result for a failure message (isError, with structured
+    content {"result": text}), as every tool's refusal is sent."""
+    return CallToolResult(
+        content=[TextContent(type="text", text=text)],
+        structured_content={"result": text},
+        is_error=True,
+    )
+
+
+# Wrong argument names agents commonly guess (they do not see a tool's schema
+# up front): canonical parameter -> names read as it. A name that is a real
+# parameter of the tool being called is never an alias.
+_ARGUMENT_ALIASES: dict[str, tuple[str, ...]] = {
+    "content": (
+        "new_source",
+        "new_body",
+        "new_value",
+        "value",
+        "code",
+        "new_content",
+    ),
+    "new_snippet": ("content", "code"),
+    "import_text": ("import_line", "line", "import"),
+    "file_path": ("path", "filepath", "file"),
+}
+
+
+class _BadArguments(Exception):
+    """The arguments of a call do not fit the tool; the message says how."""
+
+
+def _shown(names: list[str], limit: int = 5, width: int = 40) -> str:
+    """Argument names for a refusal message, kept short whatever a client
+    sent: at most `limit` names of `width` characters, unprintable
+    characters shown as "?"."""
+    shown = []
+    for name in names[:limit]:
+        text = "".join(c if c.isprintable() else "?" for c in name)
+        shown.append(text if len(text) <= width else text[:width] + "...")
+    if len(names) > limit:
+        shown.append(f"and {len(names) - limit} more")
+    return ", ".join(shown)
+
+
+def _fix_arguments(
+    tool: str, schema: dict[str, Any], arguments: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """Map the arguments of a call onto the tool's parameters.
+
+    Drops client metadata (keys starting with "_"), reads the aliases of
+    _ARGUMENT_ALIASES and a file path given as target under their real
+    names, and raises _BadArguments for a name the tool does not take or a
+    required parameter that is missing. Returns the arguments and a note for
+    each name it changed.
+    """
+    props: dict[str, Any] = schema.get("properties", {})
+    required: list[str] = schema.get("required", [])
+    args = {k: v for k, v in arguments.items() if not k.startswith("_")}
+    notes: list[str] = []
+    for canonical, aliases in _ARGUMENT_ALIASES.items():
+        if canonical not in props or canonical in args:
+            continue
+        found = [a for a in aliases if a in args and a not in props]
+        if len(found) > 1:
+            names = " and ".join(f"'{a}'" for a in found)
+            raise _BadArguments(
+                f"{tool}: ambiguous, {names} both stand for '{canonical}'; "
+                f"pass only '{canonical}'"
+            )
+        if found:
+            args[canonical] = args.pop(found[0])
+            notes.append(f"read '{found[0]}' as '{canonical}'")
+    path_as_target = (
+        "file_path" in props
+        and "file_path" not in args
+        and isinstance(args.get("target"), str)
+        and os.path.isabs(args["target"])
+    )
+    if path_as_target and "target" not in props:
+        args["file_path"] = args.pop("target")
+        notes.append("read 'target' as 'file_path'")
+    elif path_as_target and tool == "read_symbol":
+        raise _BadArguments(
+            "read_symbol: target looks like a file path; file_path is "
+            "required, and target is the symbol to read"
+        )
+    unknown = [k for k in args if k not in props]
+    missing = [k for k in required if k not in args]
+    if unknown or missing:
+        names = sorted(props, key=lambda p: p not in required)
+        message = f"{tool} takes {', '.join(names) or 'no arguments'}"
+        if unknown:
+            message += f"; unknown: {_shown(unknown)}"
+        if missing:
+            message += f"; missing: {', '.join(missing)}"
+        raise _BadArguments(message)
+    return args, notes
+
+
+def _with_note(result: CallToolResult, note: str) -> CallToolResult:
+    """Add "(note)" to a result as a content block of its own, after the
+    tool's text: that text stays exactly as the tool made it (read_symbol's
+    text goes back into replace_function as is), and so does the structured
+    content."""
+    if not result.content or not isinstance(result.content[0], TextContent):
+        return result
+    return result.model_copy(
+        update={
+            "content": [
+                *result.content,
+                TextContent(type="text", text=f"({note})"),
+            ]
+        }
+    )
+
+
+class _Server(MCPServer[Any]):
+    """MCPServer that fixes the arguments of a tool call before the SDK
+    validates them, so a wrong argument name gets one short, useful message
+    or is read as the parameter it stands for."""
+
+    # Each tool's input schema by name, read once on the first call: the
+    # tools are all registered at import time and never change afterwards.
+    _schemas: dict[str, dict[str, Any]] | None = None
+
+    async def call_tool(
+        self,
+        name: str,
+        arguments: dict[str, Any],
+        context: Context[Any, Any] | None = None,
+    ) -> CallToolResult | InputRequiredResult:
+        if self._schemas is None:
+            self._schemas = {t.name: t.input_schema for t in await self.list_tools()}
+        schema = self._schemas.get(name)
+        if schema is None:
+            return await super().call_tool(name, arguments, context)
+        try:
+            fixed, notes = _fix_arguments(name, schema, arguments)
+        except _BadArguments as e:
+            return _error_result(str(e))
+        try:
+            result = await super().call_tool(name, fixed, context)
+        except ToolError as e:
+            # The SDK's error for arguments that do not fit the tool's schema
+            # (e.g. a number for content) names only the real parameter: the
+            # note says which name the caller used.
+            if not notes:
+                raise
+            return _with_note(
+                CallToolResult(
+                    content=[TextContent(type="text", text=str(e))], is_error=True
+                ),
+                "; ".join(notes),
+            )
+        if notes and isinstance(result, CallToolResult) and not result.is_error:
+            result = _with_note(result, "; ".join(notes))
+        return result
+
+
+mcp = _Server("AST-Code-Editor", instructions=_INSTRUCTIONS, version=_server_version())
 
 # Tool annotation presets. Every tool works on one local file, so none is
 # open-world; additive tools only insert code (the file is rewritten, keeping
 # its line endings), destructive ones can also overwrite or delete existing
 # text.
-_READ_ONLY = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=False)
-_ADDITIVE = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
-_DESTRUCTIVE = ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=False)
+_READ_ONLY = ToolAnnotations(
+    read_only_hint=True, destructive_hint=False, open_world_hint=False
+)
+_ADDITIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=False, open_world_hint=False
+)
+_DESTRUCTIVE = ToolAnnotations(
+    read_only_hint=False, destructive_hint=True, open_world_hint=False
+)
 
 # Parameter types shared by several tools; the descriptions become part of
 # each tool's inputSchema.
@@ -94,8 +266,8 @@ ArrayTarget = Annotated[
     str,
     Field(
         description="Key path from the top level to a JSON, YAML or TOML "
-        "array ('project.dependencies'), or a Python module-level list's "
-        "name."
+        "array ('project.dependencies'), or a module-level list's name (JS/TS "
+        "also 'X.list', 'default', 'module.exports')."
     ),
 ]
 ImportModule = Annotated[
@@ -108,16 +280,81 @@ ImportModule = Annotated[
 ImportName = Annotated[str, Field(description="One imported name, e.g. 'Optional'.")]
 
 
-def _validate_file(file_path: str) -> str | None:
-    """Return an error message if file_path is invalid, else None."""
+class Refusal(str):
+    """A failure message. A tool returns it for every refusal and error (never
+    for a result, even one whose text starts with "Cannot"); the wrapper made
+    by _tool sends it to the client as an MCP error result (isError)."""
+
+
+# One lock per file (by its device and inode), held while a tool call runs on it.
+# Tools run in worker threads, and a file is read and rewritten in place, so
+# two calls on one file at once could lose an edit or read it half written;
+# calls on different files still run in parallel. A lock lives only while a
+# call holds or waits for it.
+_file_locks: weakref.WeakValueDictionary[Any, Any] = weakref.WeakValueDictionary()
+_file_locks_guard = threading.Lock()
+
+
+def _lock_for(file_path: object) -> contextlib.AbstractContextManager[Any]:
+    """The lock of the file a tool call names, or a no-op context when the
+    call names no usable path (it is refused by the tool itself). The key is
+    the file's device and inode, so a symlink, a hard link and a spelling in
+    another case on a case-insensitive disk all share one lock; a path that
+    does not exist is keyed by its resolved path."""
+    if not isinstance(file_path, str) or not file_path or "\0" in file_path:
+        return contextlib.nullcontext()
+    key: object
+    try:
+        info = os.stat(file_path)
+        key = (info.st_dev, info.st_ino)
+    except (OSError, ValueError):
+        try:
+            key = os.path.realpath(file_path)
+        except (OSError, ValueError):
+            return contextlib.nullcontext()
+    with _file_locks_guard:
+        lock = _file_locks.get(key)
+        if lock is None:
+            lock = _file_locks[key] = threading.Lock()
+        return lock
+
+
+def _tool(
+    annotations: ToolAnnotations,
+) -> Callable[[Callable[..., str]], Callable[..., str]]:
+    """Register a function as an MCP tool, like mcp.tool(annotations=...).
+
+    The registered wrapper turns a Refusal return into an error result with
+    the same text. The decorator returns the original function, so direct
+    calls still get a plain str or a Refusal (a str subclass).
+    """
+
+    def register(fn: Callable[..., str]) -> Callable[..., str]:
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            path = kwargs.get("file_path", args[0] if args else None)
+            with _lock_for(path):
+                result = fn(*args, **kwargs)
+            if isinstance(result, Refusal):
+                return _error_result(str(result))
+            return result
+
+        mcp.tool(annotations=annotations)(wrapper)
+        return fn
+
+    return register
+
+
+def _validate_file(file_path: str) -> Refusal | None:
+    """Return a Refusal if file_path is invalid, else None."""
     if not os.path.isabs(file_path):
-        return f"file_path must be an absolute path, got: {file_path}"
+        return Refusal(f"file_path must be an absolute path, got: {file_path}")
     if not os.path.isfile(file_path):
-        return f"File not found: {file_path}"
+        return Refusal(f"File not found: {file_path}")
     return None
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def replace_function(
     file_path: FilePath,
     target: FunctionTarget,
@@ -157,13 +394,13 @@ def replace_function(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_function: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_function crashed")
-        return f"Internal error in replace_function: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in replace_function: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def replace_function_body(
     file_path: FilePath,
     target: FunctionTarget,
@@ -182,7 +419,8 @@ def replace_function_body(
     method's rescue, else and ensure clauses stay and only the code before
     them is replaced, unless content has clauses of its own. Refused for a
     function without a block body: a Ruby endless method, or an arrow
-    function whose body is an expression (use replace_function).
+    function whose body is an expression (use replace_in_body for part of
+    it, or replace_function).
 
     Use this when: changing the implementation but not the interface.
     Don't use this when: the parameters or return type change too
@@ -201,12 +439,15 @@ def replace_function_body(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_function_body: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_function_body crashed")
-        return f"Internal error in replace_function_body: {type(e).__name__}: {e}"
+        return Refusal(
+            f"Internal error in replace_function_body: {type(e).__name__}: {e}"
+        )
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+
+@_tool(annotations=_DESTRUCTIVE)
 def replace_in_body(
     file_path: FilePath,
     target: FunctionTarget,
@@ -246,13 +487,13 @@ def replace_in_body(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_in_body: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_in_body crashed")
-        return f"Internal error in replace_in_body: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in replace_in_body: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def delete_in_body(
     file_path: FilePath, target: FunctionTarget, snippet: BodySnippet
 ) -> str:
@@ -280,13 +521,13 @@ def delete_in_body(
         return "Deleted"
     except ApplierError as e:
         logger.warning("delete_in_body: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("delete_in_body crashed")
-        return f"Internal error in delete_in_body: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in delete_in_body: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def insert_in_body(
     file_path: FilePath,
     target: FunctionTarget,
@@ -350,7 +591,9 @@ def insert_in_body(
             "insert_in_body: target='%s' file='%s' mode=%s",
             target,
             file_path,
-            "at=" + at if at else ("after" if after else ("before" if before else "none")),
+            "at=" + at
+            if at
+            else ("after" if after else ("before" if before else "none")),
         )
         applier = Applier(file_path)
         applier.insert_in_body(
@@ -363,13 +606,13 @@ def insert_in_body(
         return "Added"
     except ApplierError as e:
         logger.warning("insert_in_body: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("insert_in_body crashed")
-        return f"Internal error in insert_in_body: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in insert_in_body: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_method(
     file_path: FilePath,
     class_target: ClassTarget,
@@ -406,13 +649,13 @@ def add_method(
         return "Added"
     except ApplierError as e:
         logger.warning("add_method: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_method crashed")
-        return f"Internal error in add_method: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_method: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def delete_symbol(
     file_path: FilePath,
     target: Annotated[
@@ -455,13 +698,13 @@ def delete_symbol(
         return "Deleted"
     except ApplierError as e:
         logger.warning("delete_symbol: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("delete_symbol crashed")
-        return f"Internal error in delete_symbol: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in delete_symbol: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def replace_value(
     file_path: FilePath,
     target: Annotated[
@@ -470,8 +713,8 @@ def replace_value(
             description="Key path from the top level in a config file "
             "('project.version'; quote a key with dots, "
             "'\"editor.fontSize\"'; keys in YAML flow mappings and TOML "
-            "inline tables count, 'a.x'), a path into a Python or JS/TS "
-            "module-level dict or object ('CONFIG.\"timeout\"', "
+            "inline tables count, 'a.x'), a path into a module-level "
+            "dict or object ('CONFIG.\"timeout\"'; JS/TS also "
             "'CONFIG.server.port'), or a variable, constant, field or macro "
             "name ('MAX', 'A.x')."
         ),
@@ -486,7 +729,7 @@ def replace_value(
     `a:` becomes `a: 2`). Refused: a function, class or type (use
     replace_function), a name sharing one value with others (`a = b = 1`)
     and a declaration that cannot have a value (`extern`, TS `declare`).
-    Array elements are not addressable.
+    An array element is its index: 'profiles.0.name'.
 
     Use this when: updating a value that exists.
     Don't use this when: the key is new (add_key), or you edit an array
@@ -505,13 +748,13 @@ def replace_value(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_value: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_value crashed")
-        return f"Internal error in replace_value: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in replace_value: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_import(
     file_path: FilePath,
     import_text: Annotated[
@@ -548,23 +791,27 @@ def add_import(
         return "Skipped (duplicate)" if "already exists" in result else "Added"
     except ApplierError as e:
         logger.warning("add_import: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_import crashed")
-        return f"Internal error in add_import: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_import: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def remove_import(
     file_path: FilePath,
     import_text: Annotated[
         str,
-        Field(description="Exact import line to remove (e.g. 'import os')."),
+        Field(
+            description="Import statement to remove, as written; a multi-line "
+            "one may be given on one line (e.g. 'import os')."
+        ),
     ],
 ) -> str:
     """
-    Remove an import line, matched by its text with surrounding whitespace
-    stripped.
+    Remove an import statement (multi-line ones too), matched by its text
+    with runs of whitespace read as one space. A line that is not an import
+    is refused.
 
     Use this when: removing an unused import.
     Don't use this when: removing one name from a multi-name import
@@ -582,13 +829,13 @@ def remove_import(
         return "Removed"
     except ApplierError as e:
         logger.warning("remove_import: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("remove_import crashed")
-        return f"Internal error in remove_import: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in remove_import: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_key(
     file_path: FilePath,
     parent_target: Annotated[
@@ -597,7 +844,8 @@ def add_key(
             description="Parent container: its key path from the top level "
             "in a config file ('' for the root; quote a key with dots, "
             "'a.\"b.c\"'), or a Python or JS/TS module-level variable's "
-            "name, dotted into nested literals ('CONFIG.server')."
+            "name, dotted into nested literals ('CONFIG.server', Python "
+            "'CONFIG.\"server\"'); JS/TS also 'default', 'module.exports'."
         ),
     ],
     key: Annotated[
@@ -639,13 +887,13 @@ def add_key(
         return "Added"
     except ApplierError as e:
         logger.warning("add_key: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_key crashed")
-        return f"Internal error in add_key: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_key: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def delete_key(
     file_path: FilePath,
     target: Annotated[
@@ -653,8 +901,8 @@ def delete_key(
         Field(
             description="Key path from the top level in a config file "
             "('dependencies.tree-sitter'; quote a key with dots, "
-            "'\"editor.fontSize\"'), or a path into a Python or JS/TS "
-            "module-level dict or object ('CONFIG.\"timeout\"', "
+            "'\"editor.fontSize\"'), or a path into a module-level "
+            "dict or object ('CONFIG.\"timeout\"'; JS/TS also "
             "'CONFIG.server.port')."
         ),
     ],
@@ -663,11 +911,13 @@ def delete_key(
     Delete a key-value pair from a config file, or from a Python or JS/TS
     module-level dict or object literal. The adjacent comma goes too where
     the syntax has one, and deleting the only entry leaves `{}`; YAML and
-    TOML keys otherwise go with their lines.
+    TOML keys otherwise go with their lines. A TOML table goes with its
+    subtables. An element goes by index ('profiles.0'; [[items]]: 'items.1').
 
     Use this when: removing a whole entry.
-    Don't use this when: removing a list item (remove_from_array), or an
-    entry of an object literal passed as an argument (delete_in_body).
+    Don't use this when: removing a list item by its text
+    (remove_from_array), or an entry of an object literal passed as an
+    argument (delete_in_body).
 
     Example:
         target='CONFIG."timeout"'
@@ -681,22 +931,22 @@ def delete_key(
         return "Deleted"
     except ApplierError as e:
         logger.warning("delete_key: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("delete_key crashed")
-        return f"Internal error in delete_key: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in delete_key: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def append_to_array(
     file_path: FilePath, target: ArrayTarget, value: LiteralValue
 ) -> str:
     """
-    Append a value to a JSON, YAML or TOML array or a Python module-level
+    Append a value to a JSON, YAML or TOML array or a module-level
     list. The value follows the array's layout: an inline array stays
     inline (`[1, 2]` becomes `[1, 2, 3]`), one element per line gets a new
-    line, and a trailing comma is kept. Comments are not elements: the
-    comma goes before them.
+    line, and a trailing comma is kept.
+    Comments are not elements: the comma goes before them.
 
     Use this when: adding a list item.
     Don't use this when: adding a key-value pair (add_key).
@@ -714,13 +964,13 @@ def append_to_array(
         return "Added"
     except ApplierError as e:
         logger.warning("append_to_array: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("append_to_array crashed")
-        return f"Internal error in append_to_array: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in append_to_array: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def remove_from_array(
     file_path: FilePath,
     target: ArrayTarget,
@@ -734,8 +984,8 @@ def remove_from_array(
 ) -> str:
     """
     Remove the first element matching value_match from a JSON, YAML or
-    TOML array or a Python module-level list. An element on a line of its
-    own goes with that line and its comment; other comments stay. The
+    TOML array or a module-level list. An element on a line of its own
+    goes with that line and its comment; other comments stay. The
     trailing-comma style is kept, and removing the only element leaves
     `[]`.
 
@@ -760,13 +1010,13 @@ def remove_from_array(
         return "Removed"
     except ApplierError as e:
         logger.warning("remove_from_array: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("remove_from_array crashed")
-        return f"Internal error in remove_from_array: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in remove_from_array: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_field(
     file_path: FilePath,
     class_target: ClassTarget,
@@ -801,13 +1051,13 @@ def add_field(
         return "Added"
     except ApplierError as e:
         logger.warning("add_field: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_field crashed")
-        return f"Internal error in add_field: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_field: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def replace_signature(
     file_path: FilePath,
     target: FunctionTarget,
@@ -847,13 +1097,13 @@ def replace_signature(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_signature: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_signature crashed")
-        return f"Internal error in replace_signature: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in replace_signature: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_READ_ONLY)
+@_tool(annotations=_READ_ONLY)
 def list_symbols(file_path: FilePath) -> str:
     """
     List the symbols of a source file, one per line as `<kind> <name> (line
@@ -865,8 +1115,12 @@ def list_symbols(file_path: FilePath) -> str:
     targets `struct stat`). Kinds include function, method, class, struct,
     enum, interface, namespace, type, macro, field, variable and constant;
     a Go `var x = func(...) {...}`, listed as a variable, also takes the
-    body, parameter and signature tools. A name with a prototype or
-    forward declaration is listed once, at its definition. Read-only.
+    body, parameter and signature tools. Nested functions are listed
+    under their function (`process.save`); a const that a call
+    initializes takes the body tools if the call has one function
+    argument. A name with a prototype or forward declaration is listed
+    once, at its definition. A config file lists key paths (object,
+    array, key; YAML: the first document). Read-only.
 
     Use this when: before editing a file, to get exact target names.
     Don't use this when: you already know the target (read_symbol reads
@@ -883,33 +1137,23 @@ def list_symbols(file_path: FilePath) -> str:
         return applier.list_symbols()
     except ApplierError as e:
         logger.warning("list_symbols: %s", e)
-        return f"Cannot list symbols: {e}"
+        return Refusal(f"Cannot list symbols: {e}")
     except Exception as e:
         logger.exception("list_symbols crashed")
-        return f"Internal error in list_symbols: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in list_symbols: {type(e).__name__}: {e}")
 
 
-
-
-
-
-
-
-
-
-
-
-@mcp.tool(annotations=_ADDITIVE)
-def add_import_name(
-    file_path: FilePath, module: ImportModule, name: ImportName
-) -> str:
+@_tool(annotations=_ADDITIVE)
+def add_import_name(file_path: FilePath, module: ImportModule, name: ImportName) -> str:
     """
     Add a name to an existing `from <module> import ...` (Python) or
-    `import { ... } from "<module>"` (JS/TS) statement; a name already
-    there is left as is. It goes at its sorted place when the names are
-    sorted (plainly or as isort and ruff sort them), else at the end, in the
-    list's layout: names one per line give it a line of its own, an inline
-    list stays inline. Refused when the file has no such import.
+    `import { ... } from "<module>"` or `export { ... } from "<module>"`
+    (JS/TS) statement; a name already there is left as is. It goes at its
+    sorted place when the names are sorted (plainly or as isort and ruff
+    sort them), else at the end, in the list's layout: names one per line
+    give it a line of its own, an inline list stays inline. Refused when
+    the file has no such import. An import wins over a re-export of the
+    same module.
 
     Use this when: the module is already imported with named imports.
     Don't use this when: there is no such import yet, or for a default or
@@ -930,23 +1174,23 @@ def add_import_name(
         return "Added"
     except ApplierError as e:
         logger.warning("add_import_name: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_import_name crashed")
-        return f"Internal error in add_import_name: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_import_name: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def remove_import_name(
     file_path: FilePath, module: ImportModule, name: ImportName
 ) -> str:
     """
     Remove one name from a `from <module> import ...` (Python) or `import
-    { ... } from "<module>"` (JS/TS) statement. A name on a line of its own
-    goes with that line and its comment. Removing the only name removes the
-    statement, but is refused when a default import would be left with
-    empty braces (`import D, { a } from "m"`): use remove_import, then
-    add_import.
+    { ... } from "<module>"` or `export { ... } from "<module>"` (JS/TS)
+    statement. A name on a line of its own goes with that line and its
+    comment. Removing the only name removes the statement, but is refused
+    when a default import would be left with empty braces (`import D, { a }
+    from "m"`): use remove_import, then add_import.
 
     Use this when: dropping one name from a multi-name import.
     Don't use this when: removing the whole import line (remove_import).
@@ -969,13 +1213,13 @@ def remove_import_name(
         return "Removed"
     except ApplierError as e:
         logger.warning("remove_import_name: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("remove_import_name crashed")
-        return f"Internal error in remove_import_name: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in remove_import_name: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_parameter(
     file_path: FilePath,
     target: FunctionTarget,
@@ -1027,13 +1271,13 @@ def add_parameter(
         return "Added"
     except ApplierError as e:
         logger.warning("add_parameter: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_parameter crashed")
-        return f"Internal error in add_parameter: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_parameter: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def remove_parameter(
     file_path: FilePath,
     target: FunctionTarget,
@@ -1076,13 +1320,13 @@ def remove_parameter(
         return "Removed"
     except ApplierError as e:
         logger.warning("remove_parameter: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("remove_parameter crashed")
-        return f"Internal error in remove_parameter: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in remove_parameter: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def replace_docstring(
     file_path: FilePath,
     target: Annotated[
@@ -1126,13 +1370,13 @@ def replace_docstring(
         return "Updated"
     except ApplierError as e:
         logger.warning("replace_docstring: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("replace_docstring crashed")
-        return f"Internal error in replace_docstring: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in replace_docstring: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_READ_ONLY)
+@_tool(annotations=_READ_ONLY)
 def find_references(
     file_path: FilePath,
     target: Annotated[
@@ -1165,13 +1409,13 @@ def find_references(
         return applier.find_references(target)
     except ApplierError as e:
         logger.warning("find_references: %s", e)
-        return f"Cannot find references: {e}"
+        return Refusal(f"Cannot find references: {e}")
     except Exception as e:
         logger.exception("find_references crashed")
-        return f"Internal error in find_references: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in find_references: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def add_top_level(
     file_path: FilePath,
     content: Annotated[
@@ -1218,13 +1462,13 @@ def add_top_level(
         return "Added"
     except ApplierError as e:
         logger.warning("add_top_level: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("add_top_level crashed")
-        return f"Internal error in add_top_level: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in add_top_level: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_READ_ONLY)
+@_tool(annotations=_READ_ONLY)
 def read_symbol(
     file_path: FilePath,
     target: Annotated[
@@ -1278,17 +1522,17 @@ def read_symbol(
         return applier.read_symbol(target, depth)
     except ApplierError as e:
         logger.warning("read_symbol: %s", e)
-        return f"Cannot read symbol: {e}"
+        return Refusal(f"Cannot read symbol: {e}")
     except Exception as e:
         logger.exception("read_symbol crashed")
-        return f"Internal error in read_symbol: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in read_symbol: {type(e).__name__}: {e}")
 
 
-@mcp.tool(annotations=_READ_ONLY)
+@_tool(annotations=_READ_ONLY)
 def read_imports(file_path: FilePath) -> str:
     """
     Return the import statements of a source file (imports, includes, Ruby
-    requires), without reading the rest. Read-only.
+    requires, JS/TS re-exports), without reading the rest. Read-only.
 
     Use this when: checking a file's dependencies, as before add_import.
     Don't use this when: changing imports (add_import, remove_import).
@@ -1304,23 +1548,22 @@ def read_imports(file_path: FilePath) -> str:
         return applier.read_imports()
     except ApplierError as e:
         logger.warning("read_imports: %s", e)
-        return f"Cannot read imports: {e}"
+        return Refusal(f"Cannot read imports: {e}")
     except Exception as e:
         logger.exception("read_imports crashed")
-        return f"Internal error in read_imports: {type(e).__name__}: {e}"
+        return Refusal(f"Internal error in read_imports: {type(e).__name__}: {e}")
 
 
-
-
-@mcp.tool(annotations=_DESTRUCTIVE)
+@_tool(annotations=_DESTRUCTIVE)
 def edit_leading_comment(
     file_path: FilePath,
     target: Annotated[
         str,
         Field(
             description="Symbol name as list_symbols lists it, dotted for "
-            "nesting ('LRUCache.get'), or a YAML/TOML key path from the top "
-            "level or TOML [table] name ('tool.uv')."
+            "nesting ('LRUCache.get'), an object or dict entry ('CONFIG.port'), "
+            "or a YAML/TOML key path from the top level or TOML [table] "
+            "name ('tool.uv')."
         ),
     ],
     op: Annotated[
@@ -1372,14 +1615,15 @@ def edit_leading_comment(
         return verb_map.get(op, "Updated")
     except ApplierError as e:
         logger.warning("edit_leading_comment: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("edit_leading_comment crashed")
-        return f"Internal error in edit_leading_comment: {type(e).__name__}: {e}"
+        return Refusal(
+            f"Internal error in edit_leading_comment: {type(e).__name__}: {e}"
+        )
 
 
-
-@mcp.tool(annotations=_ADDITIVE)
+@_tool(annotations=_ADDITIVE)
 def insert_sibling(
     file_path: FilePath,
     target: Annotated[
@@ -1399,10 +1643,7 @@ def insert_sibling(
     ],
     position: Annotated[
         str,
-        Field(
-            description="'before' or 'after' the target; other values are "
-            "refused."
-        ),
+        Field(description="'before' or 'after' the target; other values are refused."),
     ],
 ) -> str:
     """
@@ -1442,11 +1683,10 @@ def insert_sibling(
         return "Added"
     except ApplierError as e:
         logger.warning("insert_sibling: %s", e)
-        return f"Cannot perform edit: {e}"
+        return Refusal(f"Cannot perform edit: {e}")
     except Exception as e:
         logger.exception("insert_sibling crashed")
-        return f"Internal error in insert_sibling: {type(e).__name__}: {e}"
-
+        return Refusal(f"Internal error in insert_sibling: {type(e).__name__}: {e}")
 
 
 def main():

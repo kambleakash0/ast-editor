@@ -8,7 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 
 WORKDIR /app
 
-RUN git clone https://github.com/kambleakash0/ast-editor . && git checkout 78270b926c1013e3b69f3849e38f4b4d3aac5600
+RUN git clone https://github.com/kambleakash0/ast-editor . && git checkout 3708a351bc75370bfe39a03ffd607bb1fe1a94db
 
 RUN (uv sync)
 
